@@ -2,7 +2,4 @@ import random
 
 
 def otpN():
-    otp=random.randint(1000,9999)
-    print(otp)
-
-otpN()
+    return str(random.randint(100000, 999999))
