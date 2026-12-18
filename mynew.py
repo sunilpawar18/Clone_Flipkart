@@ -1,192 +1,97 @@
-import time
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
+from typing import Annotated
 
-from mydb import creatconn
-from models import User, Address, OtpRequest, OtpVerify
-from OtpGenerator import otpGenerator
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session, selectinload
 
-app = FastAPI()
+from app.database import get_db
+from app.models import Category, Product, ProductImage, ProductVariant, User
+from app.schemas import CategoryCreate, CategoryOut, ProductCreate, ProductOut
+from app.security import require_roles
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-otp_store = {}
-
-OTP_TTL = 300
-MAX_TRIES = 3
+router = APIRouter(prefix="/api", tags=["catalog"])
 
 
-@app.get("/")
-def home():
-    return {"message": "API Running"}
+@router.get("/categories", response_model=list[CategoryOut])
+def list_categories(db: Annotated[Session, Depends(get_db)]):
+    return list(db.scalars(select(Category)))
 
 
-@app.post("/insert")
-def insert_user(user: User):
-
-    conn = creatconn()
-    cursor = conn.cursor()
-
-    try:
-
-        cursor.execute(
-            """
-            INSERT INTO User(mobile)
-            VALUES(%s)
-            """,
-            (user.mobile,)
-        )
-
-        conn.commit()
-
-        return {
-            "message": "User saved",
-            "usid": cursor.lastrowid
-        }
-
-    except Exception as e:
-        conn.rollback()
-        raise HTTPException(500, str(e))
-
-    finally:
-        cursor.close()
-        conn.close()
+@router.post("/categories", response_model=CategoryOut, status_code=status.HTTP_201_CREATED)
+def create_category(
+    payload: CategoryCreate,
+    _: Annotated[User, Depends(require_roles("ADMIN", "SELLER"))],
+    db: Annotated[Session, Depends(get_db)],
+):
+    cat = Category(**payload.model_dump())
+    db.add(cat)
+    db.commit()
+    db.refresh(cat)
+    return cat
 
 
-@app.post("/insertAddress")
-def insert_address(addr: Address):
-
-    conn = creatconn()
-    cursor = conn.cursor()
-
-    try:
-
-        cursor.execute(
-            """
-            INSERT INTO Address(
-                usid,
-                pincode,
-                landmark,
-                state,
-                latitude,
-                longitude,
-                location_name
-            )
-            VALUES(%s,%s,%s,%s,%s,%s,%s)
-            """,
-            (
-                addr.usid,
-                addr.pincode,
-                addr.landmark,
-                addr.state,
-                addr.latitude,
-                addr.longitude,
-                addr.location_name
-            )
-        )
-
-        conn.commit()
-
-        return {
-            "message": "Address saved",
-            "adsid": cursor.lastrowid
-        }
-
-    except Exception as e:
-        conn.rollback()
-        raise HTTPException(500, str(e))
-
-    finally:
-        cursor.close()
-        conn.close()
+@router.get("/products", response_model=list[ProductOut])
+def list_products(
+    db: Annotated[Session, Depends(get_db)],
+    category_id: int | None = None,
+    brand: str | None = None,
+    q: str | None = None,
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+):
+    stmt = select(Product).options(selectinload(Product.variants), selectinload(Product.images))
+    if category_id is not None:
+        stmt = stmt.where(Product.category_id == category_id)
+    if brand:
+        stmt = stmt.where(Product.brand == brand)
+    if q:
+        stmt = stmt.where(Product.title.ilike(f"%{q}%"))
+    stmt = stmt.offset(offset).limit(limit)
+    return list(db.scalars(stmt))
 
 
-@app.get("/display")
-def display():
-
-    conn = creatconn()
-    cursor = conn.cursor(dictionary=True)
-
-    try:
-
-        cursor.execute("SELECT * FROM User")
-
-        return cursor.fetchall()
-
-    except Exception as e:
-        raise HTTPException(500, str(e))
-
-    finally:
-        cursor.close()
-        conn.close()
+@router.get("/products/{product_id}", response_model=ProductOut)
+def get_product(product_id: int, db: Annotated[Session, Depends(get_db)]):
+    stmt = (
+        select(Product)
+        .options(selectinload(Product.variants), selectinload(Product.images))
+        .where(Product.product_id == product_id)
+    )
+    product = db.scalar(stmt)
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+    return product
 
 
-@app.post("/send-otp")
-def send_otp(req: OtpRequest):
+@router.post("/products", response_model=ProductOut, status_code=status.HTTP_201_CREATED)
+def create_product(
+    payload: ProductCreate,
+    seller: Annotated[User, Depends(require_roles("SELLER", "ADMIN"))],
+    db: Annotated[Session, Depends(get_db)],
+):
+    product = Product(
+        seller_id=seller.user_id,
+        category_id=payload.category_id,
+        title=payload.title,
+        brand=payload.brand,
+        description=payload.description,
+        specifications=payload.specifications,
+    )
+    db.add(product)
+    db.flush()
 
-    try:
-        otp = otpGenerator(req.email)
+    created_variants: list[ProductVariant] = []
+    for v in payload.variants:
+        variant = ProductVariant(product_id=product.product_id, **v.model_dump())
+        db.add(variant)
+        created_variants.append(variant)
+    db.flush()
 
-        otp_store[req.email] = {
-            "otp": otp,
-            "expiry": time.time() + OTP_TTL,
-            "tries": 0
-        }
+    for img in payload.images:
+        variant_id = img.variant_id
+        if variant_id is None and created_variants:
+            variant_id = None
+        db.add(ProductImage(product_id=product.product_id, **img.model_dump()))
 
-        return {"message": "OTP Sent"}
-
-    except Exception as e:
-        print(e)
-        raise HTTPException(
-            status_code=500,
-            detail="Could not send OTP"
-        )
-
-
-@app.post("/verify-otp")
-def verify_otp(req: OtpVerify):
-
-    record = otp_store.get(req.email)
-
-    if not record:
-        raise HTTPException(
-            status_code=400,
-            detail="No OTP Requested"
-        )
-
-    if time.time() > record["expiry"]:
-        del otp_store[req.email]
-
-        raise HTTPException(
-            status_code=400,
-            detail="OTP Expired"
-        )
-
-    if record["tries"] >= MAX_TRIES:
-        del otp_store[req.email]
-
-        raise HTTPException(
-            status_code=429,
-            detail="Too many attempts"
-        )
-
-    if req.otp != record["otp"]:
-
-        record["tries"] += 1
-
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid OTP"
-        )
-
-    del otp_store[req.email]
-
-    return {
-        "otp": "ok",
-        "verified": True
-    }
+    db.commit()
+    return get_product(product.product_id, db)
