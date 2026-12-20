@@ -1,5 +1,8 @@
-import random
+import secrets
 
 
-def otpN():
-    return str(random.randint(100000, 999999))
+def generate_otp(length: int = 6) -> str:
+    if length < 1:
+        raise ValueError("OTP length must be at least 1")
+    upper = 10**length
+    return f"{secrets.randbelow(upper):0{length}d}"
