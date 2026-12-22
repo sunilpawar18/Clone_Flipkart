@@ -1,7 +1,7 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -13,28 +13,31 @@ from app.security import require_roles
 router = APIRouter(prefix="/api", tags=["catalog"])
 
 DbSession = Annotated[Session, Depends(get_db)]
+SellerOrAdmin = Annotated[User, Depends(require_roles("SELLER", "ADMIN"))]
 
 
-def _escape_like(value: str) -> str:
-    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+# ---------- helpers ----------
 
-
-def _load_product(db: Session, product_id: int) -> Product | None:
-    stmt = (
-        select(Product)
-        .options(
-            selectinload(Product.variants),
-            selectinload(Product.images),
-        )
-        .where(Product.product_id == product_id)
+def _product_query():
+    """Base query that loads a product together with its variants and images."""
+    return select(Product).options(
+        selectinload(Product.variants),
+        selectinload(Product.images),
     )
-    return db.scalar(stmt)
 
+
+def _get_product_or_404(db: Session, product_id: int) -> Product:
+    product = db.scalar(_product_query().where(Product.product_id == product_id))
+    if product is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Product not found")
+    return product
+
+
+# ---------- categories ----------
 
 @router.get("/categories", response_model=list[CategoryOut])
-def list_categories(db: DbSession) -> list[Category]:
-    stmt = select(Category).order_by(Category.category_id)
-    return list(db.scalars(stmt))
+def list_categories(db: DbSession):
+    return list(db.scalars(select(Category)))
 
 
 @router.post(
@@ -42,24 +45,19 @@ def list_categories(db: DbSession) -> list[Category]:
     response_model=CategoryOut,
     status_code=status.HTTP_201_CREATED,
 )
-def create_category(
-    payload: CategoryCreate,
-    _: Annotated[User, Depends(require_roles("ADMIN", "SELLER"))],
-    db: DbSession,
-) -> Category:
+def create_category(payload: CategoryCreate, _: SellerOrAdmin, db: DbSession):
     category = Category(**payload.model_dump())
     db.add(category)
     try:
         db.commit()
-    except IntegrityError as exc:
+    except IntegrityError:
         db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Category already exists or violates constraints",
-        ) from exc
+        raise HTTPException(status.HTTP_409_CONFLICT, detail="Category already exists")
     db.refresh(category)
     return category
 
+
+# ---------- products ----------
 
 @router.get("/products", response_model=list[ProductOut])
 def list_products(
@@ -67,39 +65,26 @@ def list_products(
     category_id: int | None = None,
     brand: str | None = None,
     q: str | None = None,
-    limit: Annotated[int, Query(ge=1, le=100)] = 20,
-    offset: Annotated[int, Query(ge=0)] = 0,
-) -> list[Product]:
-    stmt = (
-        select(Product)
-        .options(
-            selectinload(Product.variants),
-            selectinload(Product.images),
-        )
-        .order_by(Product.product_id.desc())
-    )
-
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+):
+    stmt = _product_query()
     if category_id is not None:
         stmt = stmt.where(Product.category_id == category_id)
     if brand:
-        stmt = stmt.where(Product.brand == brand.strip())
-    if q and q.strip():
-        pattern = f"%{_escape_like(q.strip())}%"
-        stmt = stmt.where(Product.title.ilike(pattern, escape="\\"))
+        stmt = stmt.where(func.lower(Product.brand) == brand.lower())
+    if q:
+        # autoescape stops "%" and "_" typed by the user acting as wildcards
+        stmt = stmt.where(Product.title.icontains(q, autoescape=True))
 
-    stmt = stmt.offset(offset).limit(limit)
+    # a stable order is required, otherwise offset/limit pages can overlap
+    stmt = stmt.order_by(Product.product_id).offset(offset).limit(limit)
     return list(db.scalars(stmt))
 
 
 @router.get("/products/{product_id}", response_model=ProductOut)
-def get_product(product_id: int, db: DbSession) -> Product:
-    product = _load_product(db, product_id)
-    if product is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Product not found",
-        )
-    return product
+def get_product(product_id: int, db: DbSession):
+    return _get_product_or_404(db, product_id)
 
 
 @router.post(
@@ -107,52 +92,46 @@ def get_product(product_id: int, db: DbSession) -> Product:
     response_model=ProductOut,
     status_code=status.HTTP_201_CREATED,
 )
-def create_product(
-    payload: ProductCreate,
-    seller: Annotated[User, Depends(require_roles("SELLER", "ADMIN"))],
-    db: DbSession,
-) -> Product:
-    category_exists = db.scalar(
-        select(Category.category_id).where(Category.category_id == payload.category_id)
-    )
-    if category_exists is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Category not found",
-        )
-
-    product_data = payload.model_dump(exclude={"variants", "images"})
-    product = Product(seller_id=seller.user_id, **product_data)
-    db.add(product)
-    db.flush()
-
-    variants = [
-        ProductVariant(product_id=product.product_id, **v.model_dump())
-        for v in payload.variants
-    ]
-    if variants:
-        db.add_all(variants)
-
-    images = [
-        ProductImage(product_id=product.product_id, **img.model_dump())
-        for img in payload.images
-    ]
-    if images:
-        db.add_all(images)
+def create_product(payload: ProductCreate, seller: SellerOrAdmin, db: DbSession):
+    if db.get(Category, payload.category_id) is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Category does not exist")
 
     try:
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid product data or reference (check variant_id / SKU uniqueness)",
-        ) from exc
-
-    loaded = _load_product(db, product.product_id)
-    if loaded is None:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Product could not be reloaded after creation",
+        product = Product(
+            seller_id=seller.user_id,
+            category_id=payload.category_id,
+            title=payload.title,
+            brand=payload.brand,
+            description=payload.description,
+            specifications=payload.specifications,
         )
-    return loaded
+        db.add(product)
+        db.flush()  # generates product.product_id
+
+        variants = [
+            ProductVariant(product_id=product.product_id, **v.model_dump())
+            for v in payload.variants
+        ]
+        db.add_all(variants)
+        db.flush()  # generates the variant ids
+
+        valid_variant_ids = {v.variant_id for v in variants}
+        images = []
+        for img in payload.images:
+            if img.variant_id is not None and img.variant_id not in valid_variant_ids:
+                raise HTTPException(
+                    status.HTTP_400_BAD_REQUEST,
+                    detail=f"Image refers to unknown variant {img.variant_id}",
+                )
+            images.append(ProductImage(product_id=product.product_id, **img.model_dump()))
+        db.add_all(images)
+
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, detail="Product could not be saved")
+
+    return _get_product_or_404(db, product.product_id)
